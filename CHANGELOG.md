@@ -10,7 +10,29 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
 
 ## [Unreleased]
 
+### Fixed
+
+- SMTP, IMAP and POP3 now honour the caller's context for the whole
+  conversation, not just the TCP dial. A server that accepted the connection
+  and then went silent (no greeting, or no reply after `DATA`) used to block
+  `Send`, `Ping`, `Receive` and friends forever, whatever the context said.
+  SMTP and POP3 also give up after 10 minutes of server silence on any single
+  read or write (RFC 5321 section 4.5.3.2), which bounds pooled SMTP
+  connections and their health checks too.
+- POP3 refuses a single message larger than 256 MiB instead of buffering it
+  without limit, so a hostile or broken server cannot exhaust memory.
+- IMAP always closes the socket after an operation. go-imap leaves it open when
+  `LOGOUT` cannot be sent, which leaked a file descriptor per failed session.
+- IMAP `Receive` compares the message count and `limit` without truncating
+  `limit` to 32 bits.
+
 ### Changed
+
+- Message rendering sizes its buffer once and base64-encodes bodies and
+  attachments straight into it, and bare `user@domain` addresses skip the
+  `net/mail` parser. A 4 KB message drops from 44 to 27 allocations and from
+  2008 to 568 bytes; a 256 KB body renders about 4x faster with 81% less
+  memory. The output is byte-for-byte unchanged.
 
 - `SignDKIM` signs the message where it already sits in memory instead of
   copying it through `dkim.Sign`, and builds the signed output once at its final
