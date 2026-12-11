@@ -10,6 +10,14 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
 
 ## [Unreleased]
 
+### Changed
+
+- `SignDKIM` signs the message where it already sits in memory instead of
+  copying it through `dkim.Sign`, and builds the signed output once at its final
+  size. Signing a 100 KB message now allocates 347 KB instead of 454 KB
+  (`BenchmarkSignDKIM100KB`). The output is unchanged: the `DKIM-Signature`
+  header followed by the original message.
+
 ## [v0.11.0]
 
 ### Breaking
