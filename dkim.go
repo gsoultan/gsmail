@@ -1,7 +1,6 @@
 package gsmail
 
 import (
-	"bytes"
 	"crypto"
 	"crypto/x509"
 	"encoding/base64"
@@ -51,12 +50,26 @@ func SignDKIM(raw []byte, opts DKIMOptions) ([]byte, error) {
 		dkimOpts.BodyCanonicalization = dkim.CanonicalizationRelaxed
 	}
 
-	var b bytes.Buffer
-	if err := dkim.Sign(&b, bytes.NewReader(raw), dkimOpts); err != nil {
+	// dkim.Sign copies the message into a growing buffer so it can write the
+	// signature in front of it, and then copies it again into the output:
+	// about four times the message in allocations. The message is already in
+	// memory here, so hash it in place and build the output once, at its
+	// final size.
+	s, err := dkim.NewSigner(dkimOpts)
+	if err != nil {
 		return nil, fmt.Errorf("dkim: sign: %w", err)
 	}
-
-	return b.Bytes(), nil
+	if _, err := s.Write(raw); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("dkim: sign: %w", err)
+	}
+	if err := s.Close(); err != nil {
+		return nil, fmt.Errorf("dkim: sign: %w", err)
+	}
+	signature := s.Signature()
+	out := make([]byte, 0, len(signature)+len(raw))
+	out = append(out, signature...)
+	return append(out, raw...), nil
 }
 
 func parsePrivateKey(key any) (crypto.Signer, error) {
