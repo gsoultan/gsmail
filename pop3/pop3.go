@@ -3,10 +3,14 @@ package pop3
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"net"
+	"time"
 
 	sasl "github.com/emersion/go-sasl"
 	"github.com/gsoultan/gsmail"
+	"github.com/gsoultan/gsmail/internal/netx"
 	gopop3 "github.com/knadh/go-pop3"
 )
 
@@ -69,19 +73,80 @@ func (f *Receiver) opt() gopop3.Opt {
 	}
 }
 
+const (
+	// ioTimeout bounds how long the server may stay silent during a single
+	// read or write. POP3 has no IDLE, so a quiet server is a stuck one.
+	ioTimeout = 10 * time.Minute
+
+	// maxMessageSize bounds a single RETR. go-pop3 buffers the whole
+	// response in memory with no limit, so without this a hostile or broken
+	// server could stream until the process runs out of memory. It is well
+	// above what any mainstream provider accepts (Gmail and Outlook cap
+	// messages at 25 and 150 MB before transfer encoding).
+	maxMessageSize = 256 << 20
+)
+
+// session is one POP3 connection bound to a context.
+type session struct {
+	*gopop3.Conn
+	nc   *netx.Conn
+	stop func() bool
+}
+
+// close quits, closes the socket and releases ctx. go-pop3 does not close the
+// socket when the greeting fails, so the netx.Conn is closed here regardless.
+func (s *session) close() {
+	if s.Conn != nil {
+		_ = s.Quit()
+	}
+	if s.nc != nil {
+		_ = s.nc.Close()
+		s.stop()
+	}
+}
+
+// ctxDialer adapts go-pop3's context-free Dialer interface to a context.
+type ctxDialer struct {
+	ctx context.Context
+	s   *session
+}
+
+func (d *ctxDialer) Dial(network, addr string) (net.Conn, error) {
+	nd := net.Dialer{Timeout: 30 * time.Second}
+	raw, err := nd.DialContext(d.ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	d.s.nc = netx.New(raw, ioTimeout)
+	d.s.stop = d.s.nc.Bind(d.ctx)
+	return d.s.nc, nil
+}
+
+// connect opens a session bound to ctx. Always call close on the result, even
+// when err is non-nil.
+func (f *Receiver) connect(ctx context.Context) (*session, error) {
+	s := &session{}
+	opt := f.opt()
+	opt.Dialer = &ctxDialer{ctx: ctx, s: s}
+	conn, err := gopop3.New(opt).NewConn()
+	if err != nil {
+		return s, netx.ContextError(ctx, fmt.Errorf("pop3 dial: %w", err))
+	}
+	s.Conn = conn
+	return s, nil
+}
+
 // Ping checks the connection to the POP3 server.
 func (f *Receiver) Ping(ctx context.Context) error {
 	return gsmail.Retry(ctx, f.GetRetryConfig(), func() error {
-		p := gopop3.New(f.opt())
-
-		conn, err := p.NewConn()
+		conn, err := f.connect(ctx)
+		defer conn.close()
 		if err != nil {
-			return fmt.Errorf("pop3 dial: %w", err)
+			return err
 		}
-		defer func() { _ = conn.Quit() }()
 
 		if err := conn.Noop(); err != nil {
-			return fmt.Errorf("pop3 noop: %w", err)
+			return netx.ContextError(ctx, fmt.Errorf("pop3 noop: %w", err))
 		}
 
 		return nil
@@ -119,14 +184,13 @@ func (f *Receiver) Receive(ctx context.Context, limit int) ([]gsmail.Email, erro
 	return emails, err
 }
 
-func (f *Receiver) receive(ctx context.Context, limit int) ([]gsmail.Email, error) {
-	p := gopop3.New(f.opt())
-
-	conn, err := p.NewConn()
+func (f *Receiver) receive(ctx context.Context, limit int) (emails []gsmail.Email, err error) {
+	conn, err := f.connect(ctx)
+	defer conn.close()
 	if err != nil {
-		return nil, fmt.Errorf("pop3 dial: %w", err)
+		return nil, err
 	}
-	defer func() { _ = conn.Quit() }()
+	defer func() { err = netx.ContextError(ctx, err) }()
 
 	// Authenticate
 	if f.AuthMethod == gsmail.AuthXOAUTH2 || f.AuthMethod == gsmail.AuthOAUTHBEARER {
@@ -181,7 +245,7 @@ func (f *Receiver) receive(ctx context.Context, limit int) ([]gsmail.Email, erro
 		end = 1
 	}
 
-	emails := make([]gsmail.Email, 0, start-end+1)
+	emails = make([]gsmail.Email, 0, start-end+1)
 	var retrieved []int
 
 	for i := start; i >= end; i-- {
@@ -194,7 +258,13 @@ func (f *Receiver) receive(ctx context.Context, limit int) ([]gsmail.Email, erro
 
 		// RetrRaw returns a *bytes.Buffer.
 		// POP3 connections are sequential and not thread-safe.
+		conn.nc.SetReadLimit(maxMessageSize)
 		buf, err := conn.RetrRaw(i)
+		conn.nc.SetReadLimit(-1)
+		if errors.Is(err, netx.ErrReadLimit) {
+			// The same message would blow the same limit on every retry.
+			return emails, gsmail.NonRetryable(fmt.Errorf("pop3 retr %d: message larger than %d bytes: %w", i, maxMessageSize, err))
+		}
 		if err != nil {
 			return emails, fmt.Errorf("pop3 retr %d: %w", i, err)
 		}

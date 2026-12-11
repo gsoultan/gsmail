@@ -12,7 +12,16 @@ import (
 	"time"
 
 	"github.com/gsoultan/gsmail"
+	"github.com/gsoultan/gsmail/internal/netx"
 )
+
+// ioTimeout bounds how long the server may stay silent during any single read
+// or write. RFC 5321 section 4.5.3.2 recommends client timeouts of 2 to 10
+// minutes per command; the longest (waiting for the reply to the final "." of
+// DATA, while the server scans the message) is used for all of them. Without
+// it a server that accepts the connection and never answers holds the caller,
+// and a pooled connection's NOOP health check, forever.
+const ioTimeout = 10 * time.Minute
 
 // Sender represents the SMTP server configuration and implements the Sender interface.
 //
@@ -180,61 +189,79 @@ func (p *Sender) Send(ctx context.Context, email gsmail.Email) error {
 func (p *Sender) EnablePool(config PoolConfig) {
 	p.Pool = NewPool(config, func(ctx context.Context) (*smtp.Client, error) {
 		addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-		host, client, err := p.dial(ctx, addr, p.SSL)
+		host, client, conn, err := p.dial(ctx, addr, p.SSL)
 		if err != nil {
 			return nil, err
 		}
-
-		// Handle STARTTLS if not using SSL and it's supported
-		tlsOn := p.SSL
-		if !p.SSL {
-			if ok, _ := client.Extension("STARTTLS"); ok {
-				if err = client.StartTLS(p.tlsConfig(host)); err != nil {
-					_ = client.Close()
-					return nil, fmt.Errorf("starttls: %w", err)
-				}
-				tlsOn = true
-			}
+		// Bound the handshake below by ctx, then release the connection from
+		// it: a pooled connection outlives the Get that created it.
+		stop := conn.Bind(ctx)
+		client, err = p.setupPooled(ctx, host, client)
+		if !stop() && err == nil {
+			// ctx ended just as setup finished and has already poisoned the
+			// connection; do not hand a dead client to the pool.
+			_ = client.Close()
+			err = ctx.Err()
 		}
-
-		// Authenticate if configured
-		var auth smtp.Auth
-		if p.AuthMethod == gsmail.AuthXOAUTH2 || p.AuthMethod == gsmail.AuthOAUTHBEARER {
-			if !tlsOn && !p.AllowInsecureAuth {
-				_ = client.Close()
-				return nil, fmt.Errorf("oauth2 requires TLS; enable SSL/STARTTLS or AllowInsecureAuth for testing")
-			}
-			if p.TokenSource == nil {
-				_ = client.Close()
-				return nil, fmt.Errorf("oauth2 token source is nil")
-			}
-			tok, err := p.TokenSource(ctx)
-			if err != nil {
-				_ = client.Close()
-				return nil, fmt.Errorf("token source: %w", err)
-			}
-			if p.AuthMethod == gsmail.AuthXOAUTH2 {
-				auth = gsmail.NewXOAUTH2Auth(p.Username, tok)
-			} else {
-				auth = gsmail.NewOAuthBearerAuth(p.Username, tok)
-			}
-		} else if p.Username != "" {
-			auth = smtp.PlainAuth("", p.Username, p.Password, host)
+		if err != nil {
+			return nil, netx.ContextError(ctx, err)
 		}
-
-		if auth != nil {
-			if ok, _ := client.Extension("AUTH"); !ok {
-				_ = client.Close()
-				return nil, fmt.Errorf("smtp server does not support AUTH")
-			}
-			if err := client.Auth(auth); err != nil {
-				_ = client.Close()
-				return nil, classify(fmt.Errorf("smtp auth: %w", err))
-			}
-		}
-
 		return client, nil
 	})
+}
+
+// setupPooled runs STARTTLS and AUTH on a freshly dialled pooled connection.
+// It closes client on failure.
+func (p *Sender) setupPooled(ctx context.Context, host string, client *smtp.Client) (*smtp.Client, error) {
+	// Handle STARTTLS if not using SSL and it's supported
+	tlsOn := p.SSL
+	if !p.SSL {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(p.tlsConfig(host)); err != nil {
+				_ = client.Close()
+				return nil, fmt.Errorf("starttls: %w", err)
+			}
+			tlsOn = true
+		}
+	}
+
+	// Authenticate if configured
+	var auth smtp.Auth
+	if p.AuthMethod == gsmail.AuthXOAUTH2 || p.AuthMethod == gsmail.AuthOAUTHBEARER {
+		if !tlsOn && !p.AllowInsecureAuth {
+			_ = client.Close()
+			return nil, fmt.Errorf("oauth2 requires TLS; enable SSL/STARTTLS or AllowInsecureAuth for testing")
+		}
+		if p.TokenSource == nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("oauth2 token source is nil")
+		}
+		tok, err := p.TokenSource(ctx)
+		if err != nil {
+			_ = client.Close()
+			return nil, fmt.Errorf("token source: %w", err)
+		}
+		if p.AuthMethod == gsmail.AuthXOAUTH2 {
+			auth = gsmail.NewXOAUTH2Auth(p.Username, tok)
+		} else {
+			auth = gsmail.NewOAuthBearerAuth(p.Username, tok)
+		}
+	} else if p.Username != "" {
+		auth = smtp.PlainAuth("", p.Username, p.Password, host)
+	}
+
+	if auth != nil {
+		if ok, _ := client.Extension("AUTH"); !ok {
+			_ = client.Close()
+			return nil, fmt.Errorf("smtp server does not support AUTH")
+		}
+		if err := client.Auth(auth); err != nil {
+			_ = client.Close()
+			return nil, classify(fmt.Errorf("smtp auth: %w", err))
+		}
+	}
+
+	return client, nil
 }
 
 // Close closes the connection pool if it is enabled.
@@ -257,17 +284,18 @@ func (p *Sender) PoolStats() (Stats, error) {
 func (p *Sender) Ping(ctx context.Context) error {
 	return gsmail.Retry(ctx, p.GetRetryConfig(), func() error {
 		addr := net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
-		_, client, err := p.dial(ctx, addr, p.SSL)
+		_, client, conn, err := p.dial(ctx, addr, p.SSL)
 		if err != nil {
 			return err
 		}
 		defer client.Close()
+		defer conn.Bind(ctx)()
 
 		if err := client.Noop(); err != nil {
-			return fmt.Errorf("smtp noop: %w", err)
+			return netx.ContextError(ctx, fmt.Errorf("smtp noop: %w", err))
 		}
 
-		return client.Quit()
+		return netx.ContextError(ctx, client.Quit())
 	})
 }
 
@@ -346,12 +374,21 @@ func (p *Sender) authenticateAndSend(client *smtp.Client, auth smtp.Auth, from s
 }
 
 func (p *Sender) sendPlain(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
-	host, client, err := p.dial(ctx, addr, false)
+	host, client, conn, err := p.dial(ctx, addr, false)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
+	defer conn.Bind(ctx)()
 
+	if err := p.converse(client, host, auth, from, to, msg, requireTLS); err != nil {
+		return netx.ContextError(ctx, err)
+	}
+	return nil
+}
+
+func (p *Sender) converse(client *smtp.Client, host string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
+	var err error
 	tlsOn := false
 	if ok, _ := client.Extension("STARTTLS"); ok {
 		if err = client.StartTLS(p.tlsConfig(host)); err != nil {
@@ -372,45 +409,62 @@ func (p *Sender) sendPlain(ctx context.Context, addr string, auth smtp.Auth, fro
 	return nil
 }
 
-func (p *Sender) dial(ctx context.Context, addr string, useSSL bool) (string, *smtp.Client, error) {
+// dial connects and reads the server greeting. The greeting is bounded by
+// ctx; the returned conn is not bound to ctx afterwards, so the caller decides
+// how long it serves ctx (see netx.Conn.Bind).
+func (p *Sender) dial(ctx context.Context, addr string, useSSL bool) (string, *smtp.Client, *netx.Conn, error) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", nil, fmt.Errorf("split host port: %w", err)
+		return "", nil, nil, fmt.Errorf("split host port: %w", err)
 	}
 
 	d := &net.Dialer{Timeout: 30 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return "", nil, fmt.Errorf("dial: %w", err)
+		return "", nil, nil, fmt.Errorf("dial: %w", err)
 	}
+	// Wrapped beneath TLS, so StartTLS and implicit TLS both inherit the
+	// timeout and the context binding.
+	nc := netx.New(raw, ioTimeout)
+	var conn net.Conn = nc
 
 	if useSSL {
 		tlsConn := tls.Client(conn, p.tlsConfig(host))
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = tlsConn.Close()
-			return "", nil, fmt.Errorf("tls handshake: %w", err)
+			return "", nil, nil, fmt.Errorf("tls handshake: %w", err)
 		}
 		conn = tlsConn
 	}
 
+	// smtp.NewClient blocks reading the 220 greeting.
+	stop := nc.Bind(ctx)
 	client, err := smtp.NewClient(conn, host)
+	expired := !stop()
 	if err != nil {
 		_ = conn.Close()
-		return "", nil, fmt.Errorf("new smtp client: %w", err)
+		return "", nil, nil, netx.ContextError(ctx, fmt.Errorf("new smtp client: %w", err))
+	}
+	if expired {
+		// ctx ended just after the greeting arrived and has already poisoned
+		// the connection.
+		_ = client.Close()
+		return "", nil, nil, ctx.Err()
 	}
 
-	return host, client, nil
+	return host, client, nc, nil
 }
 
 func (p *Sender) sendWithSSL(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte) error {
-	_, client, err := p.dial(ctx, addr, true)
+	_, client, conn, err := p.dial(ctx, addr, true)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
+	defer conn.Bind(ctx)()
 
 	if err = p.authenticateAndSend(client, auth, from, to, msg); err != nil {
-		return err
+		return netx.ContextError(ctx, err)
 	}
 
 	_ = client.Quit()
