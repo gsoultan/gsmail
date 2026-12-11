@@ -23,6 +23,11 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
   without limit, so a hostile or broken server cannot exhaust memory.
 - IMAP always closes the socket after an operation. go-imap leaves it open when
   `LOGOUT` cannot be sent, which leaked a file descriptor per failed session.
+- Builds of this module use Go 1.27.5 (`toolchain` directive) and
+  OpenTelemetry v1.47.0, clearing the 18 advisories govulncheck reported
+  against Go 1.27.1's standard library and otel/trace v1.46.0. The `go`
+  directive is unchanged, so consumers are not forced onto a newer Go; build
+  with 1.27.5 or later to get the standard-library fixes.
 - IMAP `Receive` compares the message count and `limit` without truncating
   `limit` to 32 bits.
 
