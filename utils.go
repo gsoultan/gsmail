@@ -17,6 +17,7 @@ import (
 	"net/smtp"
 	"net/textproto"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -469,6 +470,9 @@ func (v *Validator) probe(ctx context.Context, addr, email string) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	// The deadline alone does not cover cancellation: a caller that cancels
+	// ctx (rather than letting it time out) would still wait on a silent MX.
+	defer context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })()
 
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -896,6 +900,13 @@ func FormatAddressList(addresses []string) []string {
 // names with special characters). It returns "" for an address containing CR
 // or LF, so that untrusted input cannot inject additional headers.
 func FormatAddress(s string) string {
+	// A bare addr-spec made only of atext, dots and a single '@' formats to
+	// itself whether or not net/mail accepts it (an address it rejects is
+	// returned unchanged below), so skip the parser: it was 85% of the
+	// allocations of rendering a message.
+	if isBareAddress(s) {
+		return s
+	}
 	if strings.ContainsAny(s, "\r\n") {
 		return ""
 	}
@@ -915,6 +926,35 @@ var ErrIllegalAddress = errors.New("gsmail: address contains an illegal characte
 
 // ErrEmptyAddress is returned for an address with nothing in it.
 var ErrEmptyAddress = errors.New("gsmail: address is empty")
+
+// isBareAddress reports whether s is local@domain using only RFC 5322 atext
+// and '.', with exactly one '@'.
+func isBareAddress(s string) bool {
+	at := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '@':
+			if at >= 0 {
+				return false
+			}
+			at = i
+		case c == '.', isAtext(c):
+		default:
+			return false
+		}
+	}
+	return at > 0 && at < len(s)-1
+}
+
+// isAtext reports whether c is an RFC 5322 atext character.
+func isAtext(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	}
+	return strings.IndexByte("!#$%&'*+-/=?^_`{|}~", c) >= 0
+}
 
 // ParseEmailAddress parses an email address that can be in the form of "Name <email@example.com>" or just "email@example.com".
 //
@@ -1178,53 +1218,66 @@ func isAttrChar(c byte) bool {
 	return strings.IndexByte("!#$&+-.^_`|~", c) >= 0
 }
 
-// crlf is shared rather than built inline. The line break is emitted once per
-// 76 base64 characters, and `[]byte("\r\n")` inside that loop escapes into the
-// io.Writer call and heap-allocates every time: it was the single largest
-// source of allocations when rendering a message.
-var crlf = []byte("\r\n")
+// mimeLineBytes is how many input bytes fill one 76-character base64 line
+// (RFC 2045 section 6.8).
+const mimeLineBytes = 57
 
-type base64MIMEWriter struct {
-	w   io.Writer
-	col int
-}
-
-func (w *base64MIMEWriter) Write(p []byte) (int, error) {
-	written := 0
-
-	for len(p) > 0 {
-		if w.col == 76 {
-			if _, err := w.w.Write(crlf); err != nil {
-				return written, err
-			}
-			w.col = 0
-		}
-
-		n := min(76-w.col, len(p))
-		nn, err := w.w.Write(p[:n])
-		written += nn
-		w.col += nn
-		if err != nil {
-			return written, err
-		}
-		if nn < n {
-			return written, io.ErrShortWrite
-		}
-
-		p = p[n:]
+// mimeBase64Len is the exact length appendMIMEBase64 adds for n input bytes.
+func mimeBase64Len(n int) int {
+	enc := base64.StdEncoding.EncodedLen(n)
+	if enc == 0 {
+		return 0
 	}
-
-	return written, nil
+	return enc + 2*((enc-1)/76)
 }
+
+// appendMIMEBase64 appends src as base64 wrapped at 76 characters with CRLF
+// between lines and none after the last.
+//
+// It encodes a line at a time straight into dst. The previous version streamed
+// through base64.NewEncoder and a wrapping io.Writer, which heap-allocated the
+// encoder, made two Write calls per 76-byte line, and let the destination grow
+// by doubling: rendering a 256 KiB body allocated 2 MB.
+func appendMIMEBase64(dst, src []byte) []byte {
+	dst = slices.Grow(dst, mimeBase64Len(len(src)))
+	for len(src) > mimeLineBytes {
+		dst = base64.StdEncoding.AppendEncode(dst, src[:mimeLineBytes])
+		dst = append(dst, '\r', '\n')
+		src = src[mimeLineBytes:]
+	}
+	return base64.StdEncoding.AppendEncode(dst, src)
+}
+
+// mimeChunkLines is how many encoded lines writeMIMEBase64 hands to a
+// non-buffer writer per Write call.
+const mimeChunkLines = 64
 
 func writeMIMEBase64(w io.Writer, b []byte) error {
-	wrapped := &base64MIMEWriter{w: w}
-	enc := base64.NewEncoder(base64.StdEncoding, wrapped)
-	if _, err := enc.Write(b); err != nil {
-		_ = enc.Close()
-		return err
+	// Rendering into our own buffer: append in place, no copies.
+	if bw, ok := w.(*bufferWriter); ok {
+		*bw.bufPtr = appendMIMEBase64(*bw.bufPtr, b)
+		return nil
 	}
-	return enc.Close()
+
+	// Anything else (a multipart part): encode a block of lines into a pooled
+	// scratch buffer and write it in one call.
+	scratch := getBuffer()
+	defer putBuffer(scratch)
+	const chunk = mimeLineBytes * mimeChunkLines
+	for first := true; first || len(b) > 0; first = false {
+		n := min(chunk, len(b))
+		out := (*scratch)[:0]
+		if !first {
+			out = append(out, '\r', '\n')
+		}
+		out = appendMIMEBase64(out, b[:n])
+		*scratch = out
+		if _, err := w.Write(out); err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 // ErrConflictingContentType is returned when rendering a message and the caller has
@@ -1267,6 +1320,9 @@ func WithMessage(email Email, fn func(msg []byte) error) error {
 // and WithMessage express the two things a caller actually wants -- a message
 // they keep, and a message they only read.
 func buildMessage(bufPtr *[]byte, email Email) error {
+	// Size the buffer once. Without this a large body grew it by repeated
+	// doubling, copying the message several times over.
+	*bufPtr = slices.Grow(*bufPtr, estimateMessageSize(&email))
 	writer := newBufferWriter(bufPtr)
 	var werr error
 
@@ -1468,6 +1524,31 @@ func buildMessage(bufPtr *[]byte, email Email) error {
 	}
 	write("\r\n")
 	return werr
+}
+
+// estimateMessageSize returns a close upper estimate of the rendered size of
+// email: the base64 of every body and attachment plus generous per-part and
+// header allowances. It only has to be near enough to avoid regrowing.
+func estimateMessageSize(email *Email) int {
+	const headerAllowance = 1024 // From, To, Subject, Date, Message-ID, MIME
+	const partAllowance = 256    // boundary line plus part headers
+	n := headerAllowance + len(email.Subject) + len(email.From) + len(email.ReplyTo)
+	for _, a := range email.To {
+		n += len(a) + 4
+	}
+	for _, a := range email.Cc {
+		n += len(a) + 4
+	}
+	for k, v := range email.Headers {
+		n += len(k) + len(v) + 4
+	}
+	n += partAllowance + mimeBase64Len(len(email.Body))
+	n += partAllowance + mimeBase64Len(len(email.HTMLBody))
+	for i := range email.Attachments {
+		a := &email.Attachments[i]
+		n += partAllowance + len(a.Filename)*3 + len(a.ContentType) + mimeBase64Len(len(a.Data))
+	}
+	return n
 }
 
 func writeBodyPart(mw *multipart.Writer, mediaType string, body []byte) error {

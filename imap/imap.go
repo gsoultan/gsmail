@@ -14,6 +14,7 @@ import (
 	"github.com/emersion/go-imap/client"
 	sasl "github.com/emersion/go-sasl"
 	"github.com/gsoultan/gsmail"
+	"github.com/gsoultan/gsmail/internal/netx"
 )
 
 // Receiver represents the IMAP server configuration and implements the Receiver interface.
@@ -116,10 +117,11 @@ func (f *Receiver) mailbox() string {
 // Ping checks the connection to the IMAP server.
 func (f *Receiver) Ping(ctx context.Context) error {
 	return gsmail.Retry(ctx, f.GetRetryConfig(), func() error {
-		c, _, err := f.connect(ctx)
+		c, _, release, err := f.connect(ctx)
 		if err != nil {
 			return err
 		}
+		defer release()
 		defer func() { _ = c.Logout() }()
 
 		if err := c.Noop(); err != nil {
@@ -130,16 +132,39 @@ func (f *Receiver) Ping(ctx context.Context) error {
 	})
 }
 
-func (f *Receiver) connect(ctx context.Context) (*client.Client, bool, error) {
+// connect dials, reads the greeting and negotiates TLS. The connection is
+// bound to ctx until release is called: cancelling ctx fails any command in
+// flight rather than leaving it blocked on a silent server. Callers defer
+// release before deferring Logout, so Logout is bounded by ctx too and the
+// socket is closed after it.
+//
+// No inactivity timeout is applied: an IDLE connection is legitimately silent
+// for up to idleRefreshInterval.
+func (f *Receiver) connect(ctx context.Context) (c *client.Client, tlsOn bool, release func(), err error) {
+	c, tlsOn, nc, err := f.dial(ctx)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	stop := nc.Bind(ctx)
+	// go-imap's Logout leaves the socket open when it fails to send LOGOUT
+	// (a broken or ctx-expired connection), so release always closes it.
+	return c, tlsOn, func() { stop(); _ = nc.Close() }, nil
+}
+
+func (f *Receiver) dial(ctx context.Context) (*client.Client, bool, *netx.Conn, error) {
 	addr := net.JoinHostPort(f.Host, fmt.Sprintf("%d", f.Port))
 
-	var conn net.Conn
-	var err error
 	d := net.Dialer{Timeout: 30 * time.Second}
-	conn, err = d.DialContext(ctx, "tcp", addr)
+	raw, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, false, fmt.Errorf("imap dial: %w", err)
+		return nil, false, nil, fmt.Errorf("imap dial: %w", err)
 	}
+	nc := netx.New(raw, 0)
+	var conn net.Conn = nc
+
+	// client.New and StartTLS block on the server; bound them by ctx.
+	stop := nc.Bind(ctx)
+	defer stop()
 
 	var c *client.Client
 	var tlsOn bool
@@ -147,31 +172,31 @@ func (f *Receiver) connect(ctx context.Context) (*client.Client, bool, error) {
 		tlsConn := tls.Client(conn, f.tlsConfig())
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = tlsConn.Close()
-			return nil, false, fmt.Errorf("imap tls handshake: %w", err)
+			return nil, false, nil, netx.ContextError(ctx, fmt.Errorf("imap tls handshake: %w", err))
 		}
 		c, err = client.New(tlsConn)
 		if err != nil {
 			_ = tlsConn.Close()
-			return nil, false, fmt.Errorf("imap client new: %w", err)
+			return nil, false, nil, netx.ContextError(ctx, fmt.Errorf("imap client new: %w", err))
 		}
 		tlsOn = true
 	} else {
 		c, err = client.New(conn)
 		if err != nil {
 			_ = conn.Close()
-			return nil, false, fmt.Errorf("imap client new: %w", err)
+			return nil, false, nil, netx.ContextError(ctx, fmt.Errorf("imap client new: %w", err))
 		}
 
 		// Try STARTTLS if not using SSL
 		if ok, _ := c.SupportStartTLS(); ok {
 			if err := c.StartTLS(f.tlsConfig()); err != nil {
 				_ = c.Logout()
-				return nil, false, fmt.Errorf("imap starttls: %w", err)
+				return nil, false, nil, netx.ContextError(ctx, fmt.Errorf("imap starttls: %w", err))
 			}
 			tlsOn = true
 		}
 	}
-	return c, tlsOn, nil
+	return c, tlsOn, nc, nil
 }
 
 func (f *Receiver) authenticate(ctx context.Context, c *client.Client, tlsOn bool) error {
@@ -212,10 +237,11 @@ func (f *Receiver) Receive(ctx context.Context, limit int) ([]gsmail.Email, erro
 
 	var emails []gsmail.Email
 	err := gsmail.Retry(ctx, f.GetRetryConfig(), func() error {
-		c, tlsOn, err := f.connect(ctx)
+		c, tlsOn, release, err := f.connect(ctx)
 		if err != nil {
 			return err
 		}
+		defer release()
 		defer func() { _ = c.Logout() }()
 
 		if err := f.authenticate(ctx, c, tlsOn); err != nil {
@@ -234,8 +260,10 @@ func (f *Receiver) Receive(ctx context.Context, limit int) ([]gsmail.Email, erro
 
 		start := mbox.Messages
 		var end uint32 = 1
-		if mbox.Messages > uint32(limit) {
-			end = start - uint32(limit) + 1
+		// Compared as int64: limit is an int, and converting it to uint32
+		// first would truncate a limit of 1<<32 to 0 and wrap end past start.
+		if int64(mbox.Messages) > int64(limit) {
+			end = start - uint32(limit) + 1 // limit < Messages <= MaxUint32
 		}
 
 		seqset := new(goimap.SeqSet)
@@ -256,10 +284,11 @@ func (f *Receiver) Search(ctx context.Context, options gsmail.SearchOptions, lim
 
 	var emails []gsmail.Email
 	err := gsmail.Retry(ctx, f.GetRetryConfig(), func() error {
-		c, tlsOn, err := f.connect(ctx)
+		c, tlsOn, release, err := f.connect(ctx)
 		if err != nil {
 			return err
 		}
+		defer release()
 		defer func() { _ = c.Logout() }()
 
 		if err := f.authenticate(ctx, c, tlsOn); err != nil {
@@ -320,11 +349,12 @@ func (f *Receiver) Idle(ctx context.Context) (<-chan gsmail.Email, <-chan error)
 		defer close(emailChan)
 		defer close(errChan)
 
-		c, tlsOn, err := f.connect(ctx)
+		c, tlsOn, release, err := f.connect(ctx)
 		if err != nil {
 			errChan <- err
 			return
 		}
+		defer release()
 		defer func() { _ = c.Logout() }()
 
 		if err := f.authenticate(ctx, c, tlsOn); err != nil {

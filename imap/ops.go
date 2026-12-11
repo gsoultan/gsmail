@@ -114,10 +114,11 @@ func (f *Receiver) Mailboxes(ctx context.Context) ([]string, error) {
 	err := gsmail.Retry(ctx, f.GetRetryConfig(), func() error {
 		names = nil
 
-		c, tlsOn, err := f.connect(ctx)
+		c, tlsOn, release, err := f.connect(ctx)
 		if err != nil {
 			return err
 		}
+		defer release()
 		defer func() { _ = c.Logout() }()
 
 		if err := f.authenticate(ctx, c, tlsOn); err != nil {
@@ -157,10 +158,11 @@ func (f *Receiver) storeFlags(ctx context.Context, op goimap.FlagsOp, flags []an
 // fn, retrying the whole sequence per the provider's retry configuration.
 func (f *Receiver) withMailbox(ctx context.Context, readOnly bool, fn func(*client.Client) error) error {
 	return gsmail.Retry(ctx, f.GetRetryConfig(), func() error {
-		c, tlsOn, err := f.connect(ctx)
+		c, tlsOn, release, err := f.connect(ctx)
 		if err != nil {
 			return err
 		}
+		defer release()
 		defer func() { _ = c.Logout() }()
 
 		if err := f.authenticate(ctx, c, tlsOn); err != nil {
