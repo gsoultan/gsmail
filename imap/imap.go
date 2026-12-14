@@ -190,7 +190,11 @@ func (f *Receiver) dial(ctx context.Context) (*client.Client, bool, *netx.Conn, 
 		// Try STARTTLS if not using SSL
 		if ok, _ := c.SupportStartTLS(); ok {
 			if err := c.StartTLS(f.tlsConfig()); err != nil {
-				_ = c.Logout()
+				// Not Logout: after a failed upgrade the stream is in an
+				// unknown state, LOGOUT can wait forever for a reply that
+				// never comes, and go-imap leaves the socket open when it
+				// fails. Closing the socket also stops go-imap's reader.
+				_ = nc.Close()
 				return nil, false, nil, netx.ContextError(ctx, fmt.Errorf("imap starttls: %w", err))
 			}
 			tlsOn = true
