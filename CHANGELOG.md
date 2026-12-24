@@ -12,6 +12,12 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
 
 ### Fixed
 
+- `outlook.ToOutlookHTML` no longer panics when the HTML has a `<head>` tag
+  before the `<html>` tag (for example `<head></head><html><body>…`). It now
+  adds the Outlook head block after `<html>` as it does for a document with no
+  `<head>`. `Email.SetHTMLBody` runs user HTML through this function, so one
+  badly ordered email could crash the sender. A new fuzz test,
+  `FuzzToOutlookHTML`, checks that no input makes it panic.
 - SMTP, IMAP and POP3 now honour the caller's context for the whole
   conversation, not just the TCP dial. A server that accepted the connection
   and then went silent (no greeting, or no reply after `DATA`) used to block
