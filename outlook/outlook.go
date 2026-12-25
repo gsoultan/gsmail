@@ -299,15 +299,22 @@ func ToOutlookHTML(html []byte) []byte {
 			}
 		}
 
+		headEnd := -1
 		if headIdx != -1 {
-			headEnd := bytes.IndexByte(html[headIdx:], '>')
-			if headEnd != -1 {
-				headEnd += headIdx
-				*bufPtr = append(*bufPtr, html[curr:headEnd+1]...)
-				*bufPtr = append(*bufPtr, outlookHeadTags...)
-				curr = headEnd + 1
+			if end := bytes.IndexByte(html[headIdx:], '>'); end != -1 {
+				headEnd = headIdx + end
 			}
-		} else if htmlIdx != -1 {
+		}
+		switch {
+		case headEnd != -1 && headEnd+1 >= curr:
+			*bufPtr = append(*bufPtr, html[curr:headEnd+1]...)
+			*bufPtr = append(*bufPtr, outlookHeadTags...)
+			curr = headEnd + 1
+		case htmlIdx != -1 && (headIdx == -1 || headEnd != -1):
+			// No <head>, or one that came before <html> and was copied with
+			// everything up to the <html> tag. Slicing from curr to the end of
+			// that <head> used to run backwards and panic on user HTML such as
+			// "<head></head><html>". Add the head block as if there were none.
 			*bufPtr = append(*bufPtr, []byte("\n<head>")...)
 			*bufPtr = append(*bufPtr, outlookHeadTags...)
 			*bufPtr = append(*bufPtr, []byte("</head>")...)
