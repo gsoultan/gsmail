@@ -7,6 +7,7 @@ import (
 	"net/smtp"
 
 	"github.com/emersion/go-sasl"
+	"github.com/gsoultan/gsmail/internal/netx"
 )
 
 // AuthMethod represents the authentication method.
@@ -52,17 +53,10 @@ func (a *SMTPAuth) AllowInsecure() *SMTPAuth {
 // connection without TLS. net/smtp.PlainAuth makes the same check; without it
 // a STARTTLS-stripping man in the middle would collect the bearer token.
 func (a *SMTPAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
-	if server != nil && !server.TLS && !a.allowInsecure && !isLocalhost(server.Name) {
+	if server != nil && !server.TLS && !a.allowInsecure && !netx.IsLocalhost(server.Name) {
 		return "", nil, ErrInsecureAuth
 	}
 	return a.client.Start()
-}
-
-// isLocalhost reports whether the server is on the loopback interface, where
-// an unencrypted authentication cannot be intercepted from the network. This
-// mirrors the exemption net/smtp.PlainAuth makes.
-func isLocalhost(name string) bool {
-	return name == "localhost" || name == "127.0.0.1" || name == "::1"
 }
 
 // Next continues the authentication.

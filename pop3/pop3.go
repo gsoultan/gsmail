@@ -41,8 +41,13 @@ type Receiver struct {
 	DeleteAfterRetrieve bool
 
 	// Modern auth (POP3 XOAUTH2 is not supported by this client)
-	AuthMethod        gsmail.AuthMethod
-	TokenSource       gsmail.TokenSource
+	AuthMethod  gsmail.AuthMethod
+	TokenSource gsmail.TokenSource
+
+	// AllowInsecureAuth permits sending the password or OAuth token over a
+	// connection without TLS. Without it both are refused, a password with
+	// gsmail.ErrInsecureAuth when SSL is false. Passwords to
+	// localhost are exempt. Only set it for a trusted server or in tests.
 	AllowInsecureAuth bool
 }
 
@@ -185,6 +190,13 @@ func (f *Receiver) Receive(ctx context.Context, limit int) ([]gsmail.Email, erro
 }
 
 func (f *Receiver) receive(ctx context.Context, limit int) (emails []gsmail.Email, err error) {
+	oauth := f.AuthMethod == gsmail.AuthXOAUTH2 || f.AuthMethod == gsmail.AuthOAUTHBEARER
+	// This client has no STLS, so without SSL the password would go out in
+	// clear text. That is known before dialling.
+	if !oauth && !f.SSL && !f.AllowInsecureAuth && !netx.IsLocalhost(f.Host) {
+		return nil, gsmail.NonRetryable(fmt.Errorf("pop3 auth: %w; enable SSL, or set AllowInsecureAuth for a trusted server", gsmail.ErrInsecureAuth))
+	}
+
 	conn, err := f.connect(ctx)
 	defer conn.close()
 	if err != nil {
@@ -193,7 +205,7 @@ func (f *Receiver) receive(ctx context.Context, limit int) (emails []gsmail.Emai
 	defer func() { err = netx.ContextError(ctx, err) }()
 
 	// Authenticate
-	if f.AuthMethod == gsmail.AuthXOAUTH2 || f.AuthMethod == gsmail.AuthOAUTHBEARER {
+	if oauth {
 		if !f.SSL && !f.AllowInsecureAuth {
 			return nil, fmt.Errorf("pop3 oauth2 requires TLS; enable SSL or AllowInsecureAuth for testing")
 		}

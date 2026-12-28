@@ -38,8 +38,13 @@ type Receiver struct {
 	Mailbox string
 
 	// Modern auth
-	AuthMethod        gsmail.AuthMethod
-	TokenSource       gsmail.TokenSource
+	AuthMethod  gsmail.AuthMethod
+	TokenSource gsmail.TokenSource
+
+	// AllowInsecureAuth permits sending the password or OAuth token over a
+	// connection without TLS. Without it both are refused, a password with
+	// gsmail.ErrInsecureAuth when STARTTLS is not offered. Passwords to
+	// localhost are exempt. Only set it for a trusted server or in tests.
 	AllowInsecureAuth bool
 
 	// TLS configuration (optional)
@@ -225,6 +230,11 @@ func (f *Receiver) authenticate(ctx context.Context, c *client.Client, tlsOn boo
 			return fmt.Errorf("imap authenticate: %w", err)
 		}
 	} else {
+		// A server that does not offer STARTTLS may be one whose offer was
+		// stripped by a man in the middle, so do not send the password.
+		if !tlsOn && !f.AllowInsecureAuth && !netx.IsLocalhost(f.Host) {
+			return gsmail.NonRetryable(fmt.Errorf("imap login: %w; enable SSL, or set AllowInsecureAuth for a trusted server", gsmail.ErrInsecureAuth))
+		}
 		if err := c.Login(f.Username, f.Password); err != nil {
 			return fmt.Errorf("imap login: %w", err)
 		}

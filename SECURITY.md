@@ -44,8 +44,9 @@ escape your own data before passing it to one.
 `PostmarkVerifier` authenticate provider callbacks. The `Parse*Webhook`
 functions deliberately do not: verify first, then parse.
 
-**Credentials.** OAuth authenticators refuse to send a bearer token over a
-connection without TLS. The minimum TLS version is 1.2.
+**Credentials.** SMTP, IMAP and POP3 refuse to send a password or a bearer
+token over a connection without TLS, unless you opt out. Passwords to localhost
+are exempt. The minimum TLS version is 1.2.
 
 ## What it does not defend against
 

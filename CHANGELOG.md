@@ -10,6 +10,19 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
 
 ## [Unreleased]
 
+### Breaking
+
+- **IMAP and POP3 refuse to send a password without TLS.** They used to log in
+  in clear text when the server did not offer STARTTLS (IMAP) or when `SSL` was
+  false (POP3), so anyone on the network path could read the password; for IMAP,
+  stripping STARTTLS from the server's reply was enough. The operation now fails
+  with an error that wraps `gsmail.ErrInsecureAuth`, and is not retried.
+
+  **Who this affects.** Receivers created with `ssl` set to false for a remote
+  server without TLS. Enable SSL, or, for a server you trust, set
+  `receiver.AllowInsecureAuth = true`. `localhost`, `127.0.0.1` and `::1` are
+  exempt, as they are for SMTP.
+
 ### Fixed
 
 - `outlook.ToOutlookHTML` no longer panics when the HTML has a `<head>` tag
