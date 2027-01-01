@@ -119,3 +119,10 @@ func ContextError(ctx context.Context, err error) error {
 	}
 	return fmt.Errorf("%w: %w", context.Cause(ctx), err)
 }
+
+// IsLocalhost reports whether host names the loopback interface, where an
+// unencrypted authentication cannot be intercepted from the network. This
+// mirrors the exemption net/smtp.PlainAuth makes.
+func IsLocalhost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
