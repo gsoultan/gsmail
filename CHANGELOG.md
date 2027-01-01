@@ -12,6 +12,10 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
 
 ### Fixed
 
+- `outlook.ToOutlookHTML` no longer mistakes a `<header>` element for `<head>`.
+  It used to put the Outlook `<meta>` and `<style>` block inside `<header>` and
+  skip the document or table wrapper. It now also recognises `<html>`, `<head>`
+  and `<body>` in any letter case (`<Head>`), not only all lower or all upper.
 - `outlook.ToOutlookHTML` no longer panics when the HTML has a `<head>` tag
   before the `<html>` tag (for example `<head></head><html><body>…`). It now
   adds the Outlook head block after `<html>` as it does for a document with no

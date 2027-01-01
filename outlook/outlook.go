@@ -96,12 +96,10 @@ func escapeStyle(s string) string {
 }
 
 var (
-	tagHtmlLower = []byte("<html")
-	tagHtmlUpper = []byte("<HTML")
-	tagHeadLower = []byte("<head")
-	tagHeadUpper = []byte("<HEAD")
-	tagBodyLower = []byte("<body")
-	tagBodyUpper = []byte("<BODY")
+	tagHtml      = []byte("<html")
+	tagHead      = []byte("<head")
+	tagBody      = []byte("<body")
+	tagBodyClose = []byte("</body")
 
 	outlookHeadTags = []byte(`
     <!--gsmail:outlook-->
@@ -271,9 +269,9 @@ func ToOutlookHTML(html []byte) []byte {
 	bufPtr := bufpool.Get()
 	defer bufpool.Put(bufPtr)
 
-	htmlIdx := findTag(html, tagHtmlLower, tagHtmlUpper)
-	headIdx := findTag(html, tagHeadLower, tagHeadUpper)
-	bodyIdx := findTag(html, tagBodyLower, tagBodyUpper)
+	htmlIdx := findTag(html, tagHtml)
+	headIdx := findTag(html, tagHead)
+	bodyIdx := findTag(html, tagBody)
 
 	if htmlIdx == -1 && headIdx == -1 {
 		// Fragment: Wrap in full structure with container table
@@ -329,10 +327,7 @@ func ToOutlookHTML(html []byte) []byte {
 				*bufPtr = append(*bufPtr, []byte(`<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr><td>`)...)
 				curr = bodyEnd + 1
 
-				bodyCloseIdx := bytes.Index(html[curr:], []byte("</body>"))
-				if bodyCloseIdx == -1 {
-					bodyCloseIdx = bytes.Index(html[curr:], []byte("</BODY>"))
-				}
+				bodyCloseIdx := findTag(html[curr:], tagBodyClose)
 
 				if bodyCloseIdx != -1 {
 					bodyCloseIdx += curr
@@ -352,12 +347,34 @@ func ToOutlookHTML(html []byte) []byte {
 	return fixEmptyTds(res)
 }
 
-func findTag(html, lower, upper []byte) int {
-	idx := bytes.Index(html, lower)
-	if idx == -1 {
-		idx = bytes.Index(html, upper)
+// findTag returns the index of the first occurrence of tag ("<head", "</body")
+// in html, or -1. The match ignores case, and the tag name has to end there:
+// a plain prefix search took <header> for <head> and put the Outlook head tags
+// inside it.
+func findTag(html, tag []byte) int {
+	for i := 0; ; i++ {
+		next := bytes.IndexByte(html[i:], '<')
+		if next == -1 {
+			return -1
+		}
+		i += next
+		end := i + len(tag)
+		if end >= len(html) {
+			return -1
+		}
+		if bytes.EqualFold(html[i:end], tag) && isTagNameEnd(html[end]) {
+			return i
+		}
 	}
-	return idx
+}
+
+// isTagNameEnd reports whether c ends an HTML tag name.
+func isTagNameEnd(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\f', '\r', '/', '>':
+		return true
+	}
+	return false
 }
 
 func isTableTag(tag []byte) bool {
