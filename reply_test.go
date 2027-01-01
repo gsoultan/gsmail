@@ -51,7 +51,7 @@ func TestWithReplyHTTP(t *testing.T) {
 			if err := s.Send(gsmail.WithReply(t.Context(), &r), replyEmail); err != nil {
 				t.Fatal(err)
 			}
-			if r != (gsmail.Reply{Provider: name, StatusCode: 200, Body: body}) {
+			if r != (gsmail.Reply{Provider: name, StatusCode: 200, Body: body, MessageID: "m-1"}) {
 				t.Errorf("accepted: %+v", r)
 			}
 
@@ -138,5 +138,31 @@ func TestWithReplySMTP(t *testing.T) {
 			t.Errorf("pooled %v refused: err %v, %+v", pooled, err, r)
 		}
 		_ = s.Close()
+	}
+}
+
+// SendGrid names the message in a header, Mailgun in angle brackets.
+func TestReplyMessageID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "mail/send") {
+			w.Header().Set("X-Message-Id", "sg-1")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"<mg-1@example.com>","message":"Queued. Thank you."}`))
+	}))
+	defer srv.Close()
+	sg := sendgrid.NewSender("k")
+	sg.BaseURL = srv.URL
+	mg := mailgun.NewSender("example.com", "k")
+	mg.BaseURL = srv.URL
+	for want, s := range map[string]gsmail.Sender{"sg-1": sg, "mg-1@example.com": mg} {
+		var r gsmail.Reply
+		if err := s.Send(gsmail.WithReply(t.Context(), &r), replyEmail); err != nil {
+			t.Fatal(err)
+		}
+		if r.MessageID != want {
+			t.Errorf("MessageID = %q, want %q", r.MessageID, want)
+		}
 	}
 }

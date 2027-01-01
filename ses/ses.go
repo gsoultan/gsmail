@@ -225,7 +225,8 @@ func recordReply(ctx context.Context, out *sesv2.SendEmailOutput, err error) {
 		}
 		body = fault
 	} else {
-		body = map[string]string{"MessageId": aws.ToString(out.MessageId)}
+		r.MessageID = aws.ToString(out.MessageId)
+		body = map[string]string{"MessageId": r.MessageID}
 	}
 	if b, err := json.Marshal(body); err == nil {
 		r.Body = string(b)

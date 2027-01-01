@@ -1,7 +1,9 @@
 package gsmail
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -18,6 +20,9 @@ type Reply struct {
 	// Body is the start of the HTTP body, or the SMTP reply text. It can be
 	// empty: SendGrid accepts a message with an empty body.
 	Body string
+	// MessageID is the service's own id for the message it accepted, which its
+	// webhooks name it by. Empty when it gave none, and always for SMTP.
+	MessageID string
 }
 
 type replyKey struct{}
@@ -51,5 +56,24 @@ func RecordHTTPReply(ctx context.Context, provider string, resp *http.Response) 
 	if len(body) > maxErrorBodyLen {
 		body = append(body[:maxErrorBodyLen], "..."...)
 	}
-	RecordReply(ctx, Reply{Provider: provider, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))})
+	RecordReply(ctx, Reply{
+		Provider: provider, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body)),
+		MessageID: messageID(resp.Header, body),
+	})
+}
+
+// messageID finds the id the service gave the message: SendGrid's header, or
+// Postmark's and Mailgun's JSON body.
+func messageID(h http.Header, body []byte) string {
+	if id := h.Get("X-Message-Id"); id != "" {
+		return id
+	}
+	var v struct {
+		MessageID string `json:"MessageID"`
+		ID        string `json:"id"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return ""
+	}
+	return strings.Trim(cmp.Or(v.MessageID, v.ID), "<>")
 }

@@ -28,7 +28,8 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
 - **`WithReply` hands back what the mail service answered.** A `Send` whose
   context comes from `gsmail.WithReply(ctx, &reply)` fills in the HTTP status
   and body, or the SMTP reply code and text with its queue id, for an accepted
-  and a refused message alike. All five senders support it. A send without it
+  and a refused message alike, and the service's own message id when it gave
+  one. All five senders support it. A send without it
   reads and allocates nothing extra. `RecordReply` and `RecordHTTPReply` are
   for senders written outside this module.
 
