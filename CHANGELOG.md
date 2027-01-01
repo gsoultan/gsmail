@@ -23,6 +23,15 @@ While the module is at `v0`, breaking changes ship in minor releases. Read the
   `receiver.AllowInsecureAuth = true`. `localhost`, `127.0.0.1` and `::1` are
   exempt, as they are for SMTP.
 
+### Added
+
+- **`WithReply` hands back what the mail service answered.** A `Send` whose
+  context comes from `gsmail.WithReply(ctx, &reply)` fills in the HTTP status
+  and body, or the SMTP reply code and text with its queue id, for an accepted
+  and a refused message alike. All five senders support it. A send without it
+  reads and allocates nothing extra. `RecordReply` and `RecordHTTPReply` are
+  for senders written outside this module.
+
 ### Fixed
 
 - `outlook.ToOutlookHTML` no longer mistakes a `<header>` element for `<head>`.

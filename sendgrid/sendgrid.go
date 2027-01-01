@@ -103,9 +103,12 @@ func (p *Sender) Send(ctx context.Context, email gsmail.Email) error {
 		defer gsmail.DrainAndClose(resp.Body)
 
 		if resp.StatusCode >= 400 {
-			return gsmail.NewHTTPError("sendgrid", resp)
+			httpErr := gsmail.NewHTTPError("sendgrid", resp)
+			gsmail.RecordReply(ctx, gsmail.Reply{Provider: "sendgrid", StatusCode: httpErr.StatusCode, Body: httpErr.Body})
+			return httpErr
 		}
 
+		gsmail.RecordHTTPReply(ctx, "sendgrid", resp)
 		return nil
 	})
 }

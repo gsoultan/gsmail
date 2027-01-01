@@ -2,14 +2,19 @@ package ses
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sesv2"
 	"github.com/aws/aws-sdk-go-v2/service/sesv2/types"
+	"github.com/aws/smithy-go"
 	"github.com/gsoultan/gsmail"
 )
 
@@ -193,9 +198,37 @@ func (p *Sender) send(ctx context.Context, input *sesv2.SendEmailInput) error {
 		if err != nil {
 			return fmt.Errorf("get ses client: %w", err)
 		}
-		if _, err := client.SendEmail(ctx, input); err != nil {
+		out, err := client.SendEmail(ctx, input)
+		recordReply(ctx, out, err)
+		if err != nil {
 			return fmt.Errorf("send email via ses: %w", err)
 		}
 		return nil
 	})
+}
+
+// recordReply hands the answer to a caller that asked for it. The AWS SDK
+// decodes the body itself, so it is written back as the JSON object SES sends.
+func recordReply(ctx context.Context, out *sesv2.SendEmailOutput, err error) {
+	r := gsmail.Reply{Provider: "ses", StatusCode: http.StatusOK}
+	var body any
+	if err != nil {
+		var re *awshttp.ResponseError
+		if !errors.As(err, &re) || re.HTTPStatusCode() == 0 {
+			return // no answer came
+		}
+		r.StatusCode = re.HTTPStatusCode()
+		fault := map[string]string{"message": re.Error()}
+		var api smithy.APIError
+		if errors.As(err, &api) {
+			fault = map[string]string{"code": api.ErrorCode(), "message": api.ErrorMessage()}
+		}
+		body = fault
+	} else {
+		body = map[string]string{"MessageId": aws.ToString(out.MessageId)}
+	}
+	if b, err := json.Marshal(body); err == nil {
+		r.Body = string(b)
+	}
+	gsmail.RecordReply(ctx, r)
 }

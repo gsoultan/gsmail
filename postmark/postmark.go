@@ -136,9 +136,12 @@ func (p *Sender) Send(ctx context.Context, email gsmail.Email) error {
 		defer gsmail.DrainAndClose(resp.Body)
 
 		if resp.StatusCode != http.StatusOK {
-			return gsmail.NewHTTPError("postmark", resp)
+			httpErr := gsmail.NewHTTPError("postmark", resp)
+			gsmail.RecordReply(ctx, gsmail.Reply{Provider: "postmark", StatusCode: httpErr.StatusCode, Body: httpErr.Body})
+			return httpErr
 		}
 
+		gsmail.RecordHTTPReply(ctx, "postmark", resp)
 		return nil
 	})
 }
