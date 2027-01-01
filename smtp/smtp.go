@@ -150,7 +150,7 @@ func (p *Sender) Send(ctx context.Context, email gsmail.Email) error {
 				if err != nil {
 					return err
 				}
-				err = p.sendOnClient(client, email.From, recipients, msg)
+				err = p.sendOnClient(ctx, client, email.From, recipients, msg)
 				p.Pool.Put(client, err)
 				return err
 			}
@@ -319,14 +319,14 @@ func classify(err error) error {
 	return err
 }
 
-func (p *Sender) sendOnClient(client *smtp.Client, from string, to []string, msg []byte) error {
+func (p *Sender) sendOnClient(ctx context.Context, client *smtp.Client, from string, to []string, msg []byte) error {
 	f, _ := gsmail.ParseEmailAddress(from)
 	if f != nil {
 		from = f.Address
 	}
 
 	if err := client.Mail(from); err != nil {
-		return classify(fmt.Errorf("smtp mail from: %w", err))
+		return refused(ctx, fmt.Errorf("smtp mail from: %w", err))
 	}
 
 	for _, t := range to {
@@ -335,32 +335,53 @@ func (p *Sender) sendOnClient(client *smtp.Client, from string, to []string, msg
 			rcpt = a.Address
 		}
 		if err := client.Rcpt(rcpt); err != nil {
-			return classify(fmt.Errorf("smtp rcpt to %s: %w", t, err))
+			return refused(ctx, fmt.Errorf("smtp rcpt to %s: %w", t, err))
 		}
 	}
 
-	return p.writeData(client, msg)
+	return p.writeData(ctx, client, msg)
 }
 
-func (p *Sender) writeData(client *smtp.Client, msg []byte) error {
-	w, err := client.Data()
+func (p *Sender) writeData(ctx context.Context, client *smtp.Client, msg []byte) error {
+	// What smtp.Client.Data does, written out because it throws away the
+	// server's final reply, which is where the queue id is.
+	id, err := client.Text.Cmd("DATA")
+	if err == nil {
+		client.Text.StartResponse(id)
+		_, _, err = client.Text.ReadResponse(354)
+		client.Text.EndResponse(id)
+	}
 	if err != nil {
-		return classify(fmt.Errorf("smtp data: %w", err))
+		return refused(ctx, fmt.Errorf("smtp data: %w", err))
 	}
 
+	w := client.Text.DotWriter()
 	if _, err = w.Write(msg); err != nil {
 		_ = w.Close()
 		return fmt.Errorf("write message: %w", err)
 	}
-
 	if err := w.Close(); err != nil {
-		return classify(fmt.Errorf("close data writer: %w", err))
+		return fmt.Errorf("close data writer: %w", err)
 	}
-
+	code, text, err := client.Text.ReadResponse(250)
+	if err != nil {
+		return refused(ctx, fmt.Errorf("close data writer: %w", err))
+	}
+	gsmail.RecordReply(ctx, gsmail.Reply{Provider: "smtp", StatusCode: code, Body: text})
 	return nil
 }
 
-func (p *Sender) authenticateAndSend(client *smtp.Client, auth smtp.Auth, from string, to []string, msg []byte) error {
+// refused classifies a failed command, and hands the server's reply to a
+// caller that asked for it.
+func refused(ctx context.Context, err error) error {
+	var proto *textproto.Error
+	if errors.As(err, &proto) {
+		gsmail.RecordReply(ctx, gsmail.Reply{Provider: "smtp", StatusCode: proto.Code, Body: proto.Msg})
+	}
+	return classify(err)
+}
+
+func (p *Sender) authenticateAndSend(ctx context.Context, client *smtp.Client, auth smtp.Auth, from string, to []string, msg []byte) error {
 	if auth != nil {
 		if ok, _ := client.Extension("AUTH"); !ok {
 			return fmt.Errorf("smtp server does not support AUTH")
@@ -370,7 +391,7 @@ func (p *Sender) authenticateAndSend(client *smtp.Client, auth smtp.Auth, from s
 		}
 	}
 
-	return p.sendOnClient(client, from, to, msg)
+	return p.sendOnClient(ctx, client, from, to, msg)
 }
 
 func (p *Sender) sendPlain(ctx context.Context, addr string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
@@ -381,13 +402,13 @@ func (p *Sender) sendPlain(ctx context.Context, addr string, auth smtp.Auth, fro
 	defer client.Close()
 	defer conn.Bind(ctx)()
 
-	if err := p.converse(client, host, auth, from, to, msg, requireTLS); err != nil {
+	if err := p.converse(ctx, client, host, auth, from, to, msg, requireTLS); err != nil {
 		return netx.ContextError(ctx, err)
 	}
 	return nil
 }
 
-func (p *Sender) converse(client *smtp.Client, host string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
+func (p *Sender) converse(ctx context.Context, client *smtp.Client, host string, auth smtp.Auth, from string, to []string, msg []byte, requireTLS bool) error {
 	var err error
 	tlsOn := false
 	if ok, _ := client.Extension("STARTTLS"); ok {
@@ -401,7 +422,7 @@ func (p *Sender) converse(client *smtp.Client, host string, auth smtp.Auth, from
 		return fmt.Errorf("oauth2 requires TLS; enable SSL/STARTTLS or AllowInsecureAuth for testing")
 	}
 
-	if err = p.authenticateAndSend(client, auth, from, to, msg); err != nil {
+	if err = p.authenticateAndSend(ctx, client, auth, from, to, msg); err != nil {
 		return err
 	}
 
@@ -463,7 +484,7 @@ func (p *Sender) sendWithSSL(ctx context.Context, addr string, auth smtp.Auth, f
 	defer client.Close()
 	defer conn.Bind(ctx)()
 
-	if err = p.authenticateAndSend(client, auth, from, to, msg); err != nil {
+	if err = p.authenticateAndSend(ctx, client, auth, from, to, msg); err != nil {
 		return netx.ContextError(ctx, err)
 	}
 
